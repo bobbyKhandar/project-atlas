@@ -1,0 +1,40 @@
+name: Project progress report
+on:
+  push:
+    branches: [main]
+    paths:
+      - .projects/reports/*.json
+permissions:
+  contents: read
+jobs:
+  report:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Publish merged Codex reports
+        env:
+          REPORT_TOKEN: ${{ secrets.PROJECTS_AGENT_TOKEN }}
+          SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ vars.SUPABASE_PUBLISHABLE_KEY }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            changed="$(git ls-tree -r --name-only "$EVENT_SHA" -- '.projects/reports/*.json')"
+          else
+            changed="$(git diff --name-only --diff-filter=AM "$EVENT_BEFORE" "$EVENT_SHA" -- '.projects/reports/*.json')"
+          fi
+          while IFS= read -r file; do
+            [ -n "$file" ] && [ -f "$file" ] || continue
+            curl --fail-with-body --silent --show-error \
+              "$SUPABASE_URL/functions/v1/projects-api" \
+              -H "apikey: $SUPABASE_PUBLISHABLE_KEY" \
+              -H "x-agent-token: $REPORT_TOKEN" \
+              -H 'content-type: application/json' \
+              --data-binary "@$file"
+          done <<EOF
+          $changed
+          EOF
