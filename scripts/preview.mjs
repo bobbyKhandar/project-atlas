@@ -67,7 +67,6 @@ const previewDetail = {
 const env = {
   SUPABASE_URL: "https://example.supabase.co",
   SUPABASE_PUBLISHABLE_KEY: "sb_publishable_preview",
-  PROJECTS_SITE_SECRET: "preview-only",
 };
 
 function send(response, nodeResponse) {

@@ -1,6 +1,6 @@
 const projectUrl = Deno.env.get("SUPABASE_URL")!;
 const secretKeys = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") ?? "{}");
-const databaseKey = secretKeys.default ?? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+const serviceKey = secretKeys.default ?? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 
 const jsonHeaders = {
   "content-type": "application/json; charset=utf-8",
@@ -11,15 +11,10 @@ function respond(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: jsonHeaders });
 }
 
-async function digest(value: string): Promise<string> {
-  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
-}
-
 function adminHeaders(prefer?: string): HeadersInit {
   return {
-    apikey: databaseKey,
-    authorization: `Bearer ${databaseKey}`,
+    apikey: serviceKey,
+    authorization: `Bearer ${serviceKey}`,
     "content-type": "application/json",
     ...(prefer ? { prefer } : {}),
   };
@@ -51,6 +46,21 @@ async function rpc(name: string, body: Record<string, unknown>): Promise<any> {
   const text = await response.text();
   if (!response.ok) throw new Error(`Database operation failed (${response.status}): ${text.slice(0, 500)}`);
   return text ? JSON.parse(text) : null;
+}
+
+async function authenticatedUser(request: Request): Promise<any | null> {
+  const authorization = request.headers.get("authorization") ?? "";
+  const match = authorization.match(/^Bearer\s+(.+)$/i);
+  if (!match) return null;
+  const response = await fetch(`${projectUrl}/auth/v1/user`, {
+    headers: { apikey: serviceKey, authorization: `Bearer ${match[1]}` },
+  });
+  if (!response.ok) return null;
+  return await response.json();
+}
+
+function isAgent(user: any): boolean {
+  return user?.app_metadata?.projects_agent === true;
 }
 
 function text(value: unknown, limit = 4000): string {
@@ -85,17 +95,42 @@ function safeLinks(value: unknown): Array<{ title: string; url: string }> {
   });
 }
 
-async function siteRequest(request: Request, body: any, userId: string): Promise<Response> {
-  const suppliedSecret = request.headers.get("x-projects-site-secret") ?? "";
-  const siteSecretHash = await digest(suppliedSecret);
-  const secretRows = await query("integration_secrets", {
-    select: "id",
-    token_hash: `eq.${siteSecretHash}`,
-    name: "eq.chatgpt-site",
-    active: "eq.true",
-    limit: "1",
+async function createAgentUser(projectId: string, agentTokenId: string): Promise<{ email: string; password: string; userId: string }> {
+  const email = `agent-${agentTokenId}@agents.projects.invalid`;
+  const password = `${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
+  const response = await fetch(`${projectUrl}/auth/v1/admin/users`, {
+    method: "POST",
+    headers: adminHeaders(),
+    body: JSON.stringify({
+      email,
+      password,
+      email_confirm: true,
+      app_metadata: {
+        projects_agent: true,
+        project_id: projectId,
+        agent_token_id: agentTokenId,
+      },
+    }),
   });
-  if (!secretRows?.length) return respond({ error: "Unauthorized" }, 401);
+  const text = await response.text();
+  if (!response.ok) throw new Error(`Auth user creation failed (${response.status}): ${text.slice(0, 500)}`);
+  const result = JSON.parse(text);
+  const userId = result.user?.id ?? result.id;
+  if (!userId) throw new Error("Auth did not return the new agent ID.");
+  return { email, password, userId };
+}
+
+async function deleteAuthUser(userId: string): Promise<void> {
+  await fetch(`${projectUrl}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
+    method: "DELETE",
+    headers: adminHeaders(),
+  });
+}
+
+async function dashboardRequest(body: any, user: any): Promise<Response> {
+  const userId = text(user?.id, 80);
+  if (!userId) return respond({ error: "Sign in to Supabase to use the Projects dashboard." }, 401);
+  if (isAgent(user)) return respond({ error: "Agent credentials can only submit progress reports." }, 403);
 
   const action = text(body.action, 80);
   if (action === "list_projects") {
@@ -161,8 +196,12 @@ async function siteRequest(request: Request, body: any, userId: string): Promise
         return respond({ error: error instanceof Error ? error.message : "The repository URL is invalid." }, 400);
       }
     }
-    for (const key of ["name", "description", "repository_url", "default_branch", "status"]) {
-      if (key !== "repository_url" && body[key] !== undefined) patch[key] = text(body[key], key === "name" ? 120 : 4000);
+    for (const key of ["name", "description", "default_branch"] as const) {
+      if (body[key] !== undefined) patch[key] = text(body[key], key === "name" ? 120 : 4000);
+    }
+    if (body.status !== undefined) {
+      if (!["active", "paused", "completed"].includes(body.status)) return respond({ error: "Choose a valid project status." }, 400);
+      patch.status = body.status;
     }
     const rows = await query("projects", { id: `eq.${projectId}`, owner_user_id: `eq.${userId}`, select: "*" }, {
       method: "PATCH", prefer: "return=representation", body: patch,
@@ -171,13 +210,24 @@ async function siteRequest(request: Request, body: any, userId: string): Promise
   }
 
   if (action === "create_agent_token") {
-    const rawToken = `prj_${crypto.randomUUID().replaceAll("-", "")}${crypto.randomUUID().replaceAll("-", "")}`;
-    const rows = await query("agent_tokens", {}, {
-      method: "POST",
-      prefer: "return=representation",
-      body: { project_id: projectId, label: text(body.label, 120) || "Codex", token_hash: await digest(rawToken) },
-    });
-    return respond({ token: rawToken, record: rows?.[0] }, 201);
+    const agentTokenId = crypto.randomUUID();
+    const agent = await createAgentUser(projectId, agentTokenId);
+    try {
+      const rows = await query("agent_tokens", {}, {
+        method: "POST",
+        prefer: "return=representation",
+        body: {
+          id: agentTokenId,
+          project_id: projectId,
+          label: text(body.label, 120) || "Codex",
+          auth_user_id: agent.userId,
+        },
+      });
+      return respond({ credential: { email: agent.email, password: agent.password }, record: rows?.[0] }, 201);
+    } catch (error) {
+      await deleteAuthUser(agent.userId);
+      throw error;
+    }
   }
 
   if (action === "revoke_agent_token") {
@@ -263,17 +313,20 @@ async function siteRequest(request: Request, body: any, userId: string): Promise
   return respond({ error: "Unknown action." }, 404);
 }
 
-async function agentReport(request: Request, body: any): Promise<Response> {
-  const token = request.headers.get("x-agent-token") ?? "";
-  if (!token) return respond({ error: "Missing agent token." }, 401);
+async function agentReport(body: any, user: any): Promise<Response> {
+  if (!isAgent(user)) return respond({ error: "Agent credentials are required for report submissions." }, 403);
+  const agentTokenId = text(user?.app_metadata?.agent_token_id, 80);
+  const projectId = text(user?.app_metadata?.project_id, 80);
   const records = await query("agent_tokens", {
-    select: "id,project_id,revoked_at",
-    token_hash: `eq.${await digest(token)}`,
+    select: "id,project_id,auth_user_id,revoked_at",
+    id: `eq.${agentTokenId}`,
+    project_id: `eq.${projectId}`,
+    auth_user_id: `eq.${text(user?.id, 80)}`,
     revoked_at: "is.null",
     limit: "1",
   });
   const record = records?.[0];
-  if (!record) return respond({ error: "Agent token is invalid or revoked." }, 401);
+  if (!record) return respond({ error: "Agent credential is invalid or revoked." }, 401);
   const projects = await query("projects", {
     select: "owner_user_id",
     id: `eq.${record.project_id}`,
@@ -318,9 +371,9 @@ async function agentReport(request: Request, body: any): Promise<Response> {
 
 Deno.serve(async request => {
   if (request.method !== "POST") return respond({ error: "Use POST." }, 405);
-  let body: any;
   const rawBody = await request.text();
   if (rawBody.length > 100_000) return respond({ error: "Report is too large." }, 413);
+  let body: any;
   try {
     body = JSON.parse(rawBody);
   } catch {
@@ -328,12 +381,12 @@ Deno.serve(async request => {
   }
 
   try {
-    if (request.headers.get("x-agent-token")) return await agentReport(request, body);
-    const userId = request.headers.get("x-projects-user-id")?.trim() ?? "";
-    if (!userId) return respond({ error: "Sign in with ChatGPT to use the dashboard." }, 401);
-    return await siteRequest(request, body, userId);
+    const user = await authenticatedUser(request);
+    if (!user?.id) return respond({ error: "Your Supabase session is invalid. Sign in again." }, 401);
+    if (text(body.action, 80) === "submit_agent_report") return await agentReport(body, user);
+    return await dashboardRequest(body, user);
   } catch (error) {
-    console.error(error);
-    return respond({ error: error instanceof Error ? error.message : "The request could not be completed." }, 500);
+    console.error("Projects API request failed", error);
+    return respond({ error: "The request could not be completed. Try again shortly." }, 500);
   }
 });

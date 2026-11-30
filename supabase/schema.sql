@@ -83,7 +83,8 @@ create table public.agent_tokens (
   id uuid primary key default gen_random_uuid(),
   project_id uuid not null references public.projects(id) on delete cascade,
   label text not null,
-  token_hash text not null unique,
+  auth_user_id uuid not null unique,
+  token_hash text unique,
   created_at timestamptz not null default now(),
   last_used_at timestamptz,
   revoked_at timestamptz

@@ -16,12 +16,19 @@ jobs:
           fetch-depth: 0
       - name: Publish merged Codex reports
         env:
-          REPORT_TOKEN: ${{ secrets.PROJECTS_AGENT_TOKEN }}
+          AGENT_EMAIL: ${{ secrets.PROJECTS_AGENT_EMAIL }}
+          AGENT_PASSWORD: ${{ secrets.PROJECTS_AGENT_PASSWORD }}
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SUPABASE_PUBLISHABLE_KEY: ${{ vars.SUPABASE_PUBLISHABLE_KEY }}
           EVENT_BEFORE: ${{ github.event.before }}
           EVENT_SHA: ${{ github.sha }}
         run: |
+          auth_response="$(curl --fail-with-body --silent --show-error \
+            "$SUPABASE_URL/auth/v1/token?grant_type=password" \
+            -H "apikey: $SUPABASE_PUBLISHABLE_KEY" \
+            -H 'content-type: application/json' \
+            --data "$(jq -nc --arg email "$AGENT_EMAIL" --arg password "$AGENT_PASSWORD" '{email:$email,password:$password}')")"
+          access_token="$(jq -er '.access_token' <<< "$auth_response")"
           if [ "$EVENT_BEFORE" = "0000000000000000000000000000000000000000" ]; then
             changed="$(git ls-tree -r --name-only "$EVENT_SHA" -- '.projects/reports/*.json')"
           else
@@ -32,9 +39,9 @@ jobs:
             curl --fail-with-body --silent --show-error \
               "$SUPABASE_URL/functions/v1/projects-api" \
               -H "apikey: $SUPABASE_PUBLISHABLE_KEY" \
-              -H "x-agent-token: $REPORT_TOKEN" \
+              -H "authorization: Bearer $access_token" \
               -H 'content-type: application/json' \
-              --data-binary "@$file"
+              --data-binary "$(jq -c '. + {action:"submit_agent_report"}' "$file")"
           done <<EOF
           $changed
           EOF
