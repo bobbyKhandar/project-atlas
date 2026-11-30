@@ -26,7 +26,7 @@ const htmlRaw = String.raw`<!doctype html>
 </head>
 <body>
   <div id="root"><div class="loading">Opening your projects…</div></div>
-  <script>
+  <script id="app-source" type="application/json">
   const icons={mark:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5z"/><path d="m4.4 7.7 7.6 4.4 7.6-4.4M12 12v8.5"/></svg>',plus:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>',layers:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m12 3 9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg>',alert:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3 2.8 20h18.4z"/><path d="M12 9v5m0 3h.01"/></svg>',clock:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',arrow:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h13m-5-5 5 5-5 5"/></svg>',check:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 4 4L19 6"/></svg>',repo:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.5 6h4a3 3 0 0 1 3 3v.5a3 3 0 0 1-3 3h-1a3 3 0 0 0-3 3v.1"/></svg>'};
   const root=document.getElementById('root');const sessionKey='projects.dashboard.session';let state={projects:[],selected:null,detail:null,identity:null,config:null,authSession:null,authNotice:'',authSent:false,loading:true,error:'',agentCredential:null,tab:'overview'};
   const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -120,6 +120,13 @@ jobs:
 </body>
 </html>`;
 const html = htmlRaw.replaceAll("\\`", "`").replaceAll("\\${", "${");
+const appSourceTag = '<script id="app-source" type="application/json">';
+const appSourceStart = html.indexOf(appSourceTag);
+const appSourceBodyStart = appSourceStart + appSourceTag.length;
+const appSourceEnd = html.indexOf("</script>", appSourceBodyStart);
+if (appSourceStart < 0 || appSourceEnd < 0) throw new Error("Could not extract the dashboard client script.");
+const clientScript = html.slice(appSourceBodyStart, appSourceEnd);
+const pageHtml = html.slice(0, appSourceStart) + '<script src="/app.js" defer></script>' + html.slice(appSourceEnd + "</script>".length);
 
 const downloads = {
   "report_on_stop.py": "__REPORT_HOOK__",
@@ -131,7 +138,13 @@ const headers = {
   "content-type": "text/html; charset=utf-8",
   "x-content-type-options": "nosniff",
   "referrer-policy": "strict-origin-when-cross-origin",
-  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; frame-ancestors 'self'; form-action 'self'",
+  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; frame-ancestors 'self'; form-action 'self'",
+};
+
+const clientScriptHeaders = {
+  "content-type": "text/javascript; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
 };
 
 function json(data, status = 200) {
@@ -302,8 +315,12 @@ export default {
       }
     }
 
+    if (url.pathname === "/app.js" && request.method === "GET") {
+      if (!identity.id) return Response.redirect(new URL(`/signin-with-chatgpt?returnTo=${encodeURIComponent(url.pathname)}`, request.url), 302);
+      return new Response(clientScript, { headers: clientScriptHeaders });
+    }
     if (url.pathname.startsWith("/api/")) return json({ error: "Not found." }, 404);
-    if (url.pathname === "/auth/callback") return new Response(html, { headers });
+    if (url.pathname === "/auth/callback") return new Response(pageHtml, { headers });
     if (url.pathname.startsWith("/downloads/")) {
       if (!identity.id) return Response.redirect(new URL(`/signin-with-chatgpt?returnTo=${encodeURIComponent(url.pathname + url.search)}`, request.url), 302);
       const fileName = url.pathname.slice("/downloads/".length);
@@ -313,6 +330,6 @@ export default {
       return json({ error: "Not found." }, 404);
     }
     if (!identity.id) return Response.redirect(new URL(`/signin-with-chatgpt?returnTo=${encodeURIComponent(url.pathname + url.search)}`, request.url), 302);
-    return new Response(html, { headers });
+    return new Response(pageHtml, { headers });
   },
 };

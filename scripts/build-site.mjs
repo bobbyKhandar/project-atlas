@@ -29,7 +29,7 @@ if (workerTemplateStart < 0 || htmlStart === 0 || htmlEnd < 0) {
 }
 const htmlRaw = workerSource.slice(htmlStart, htmlEnd);
 const pageSource = htmlRaw.replaceAll("\\`", "`").replaceAll("\\${", "${");
-const script = pageSource.match(/<script>([\s\S]*?)<\/script>/)?.[1];
+const script = pageSource.match(/<script id="app-source" type="application\/json">([\s\S]*?)<\/script>/)?.[1];
 if (!script) throw new Error("Could not find the embedded dashboard script.");
 const syntaxCheckPath = resolve(projectRoot, "dist/client-script-check.mjs");
 await writeFile(syntaxCheckPath, script);
